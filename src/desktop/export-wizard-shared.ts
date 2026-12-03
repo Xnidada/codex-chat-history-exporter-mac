@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { createTranslator, type Locale, type LanguagePreference } from "./i18n";
 
 import { buildChildSessionMap } from "../core/session-index";
 import { loadSessionRowsFromSummary } from "../core/session-loader";
@@ -18,6 +19,8 @@ export interface ChildSessionPreview {
 }
 
 export interface WizardPayload {
+  language?: LanguagePreference;
+  languageDraft?: Record<string, string | boolean>;
   selectedProfileId: string;
   selectedSessionIds: string[];
   outputDir: string;
@@ -68,30 +71,32 @@ export async function writeExportIndex(outputDir: string, rows: Array<{ title: s
   await writeFile(join(outputDir, "index.md"), `${lines.join("\n")}\n`, "utf8");
 }
 
-export async function summarizeChildSessionContent(summary: SessionSummary, limit = 260): Promise<string> {
+export async function summarizeChildSessionContent(summary: SessionSummary, limit = 260, locale: Locale = "zh"): Promise<string> {
+  const t = createTranslator(locale);
   try {
     const rows = await loadSessionRowsFromSummary(summary);
     const items = normalizeTimeline(rows);
     const transcript = items
       .filter((item) => item.kind === "transcript")
       .slice(0, 4)
-      .map((item) => `${item.role === "user" ? "用户" : "助手"}：${item.text}`)
+      .map((item) => `${t(item.role === "user" ? "用户" : "助手")}${locale === "zh" ? "：" : ": "}${item.text}`)
       .filter(Boolean)
       .join("\n\n")
       .trim();
 
     if (!transcript) {
-      return "该子会话暂无可预览的正文内容。";
+      return t("该子会话暂无可预览的正文内容。");
     }
 
     return transcript.length <= limit ? transcript : `${transcript.slice(0, limit)}…`;
   } catch {
-    return "该子会话预览读取失败。";
+    return t("该子会话预览读取失败。");
   }
 }
 
 export async function buildChildSessionPreviewMap(
-  sessions: SessionSummary[]
+  sessions: SessionSummary[],
+  locale: Locale = "zh"
 ): Promise<Record<string, ChildSessionPreview[]>> {
   const childSessionMap = buildChildSessionMap(sessions);
   const previewEntries = await Promise.all(
@@ -104,7 +109,7 @@ export async function buildChildSessionPreviewMap(
           agentNickname: session.agentNickname,
           agentRole: session.agentRole,
           parentSessionId: session.parentSessionId,
-          previewText: await summarizeChildSessionContent(session)
+          previewText: await summarizeChildSessionContent(session, 260, locale)
         }))
       );
 

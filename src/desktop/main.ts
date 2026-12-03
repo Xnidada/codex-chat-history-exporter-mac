@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { createTranslator, resolveLocale, localizeProfile, type Locale } from "./i18n";
 
 import { exportSession } from "../core/exporter";
 import { getBuiltinProfiles, validateProfile } from "../core/profile";
@@ -23,6 +24,10 @@ import type { RecentExportEntry } from "./export-wizard";
 const IPC_CHANNEL = "codex-chat-exporter:message";
 const DESKTOP_CODEX_ROOT_KEY = "codexChatExporter.desktop.codexRoot";
 const DESKTOP_RECENT_EXPORTS_KEY = "codexChatExporter.desktop.recentExports";
+
+let locale: Locale = "en";
+let languageDraft: Record<string, string | boolean> | undefined;
+const t = (text: string) => createTranslator(locale)(text);
 
 let mainWindow: BrowserWindow | null = null;
 let profileStore: ProfileStore;
@@ -90,7 +95,8 @@ function resolvePrimaryDocumentPath(outputDir: string, selectedCount: number, se
 
 async function renderDesktopShell(window: BrowserWindow): Promise<void> {
   const [profiles, sessions] = await Promise.all([profileStore.listProfiles(), scanSessions(runtimeConfig.codexRoot)]);
-  const childPreviewMap = await buildChildSessionPreviewMap(sessions);
+  locale = resolveLocale(uiStateStore.getState().language ?? "system", app.getPreferredSystemLanguages());
+  const childPreviewMap = await buildChildSessionPreviewMap(sessions, locale);
   const state = uiStateStore.getState();
 
   if (!state.outputDir && runtimeConfig.defaultOutputDir) {
@@ -98,6 +104,8 @@ async function renderDesktopShell(window: BrowserWindow): Promise<void> {
   }
 
   const html = renderExportWizardHtml({
+    locale,
+    languageDraft,
     profiles,
     sections: getAllSectionDefinitions(),
     sessions,
@@ -115,6 +123,7 @@ async function renderDesktopShell(window: BrowserWindow): Promise<void> {
   });
 
   await window.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(html)}`);
+  languageDraft = undefined;
 }
 
 async function postProfilesUpdated(window: BrowserWindow, selectedProfileId: string): Promise<void> {
@@ -122,7 +131,7 @@ async function postProfilesUpdated(window: BrowserWindow, selectedProfileId: str
   sendToRenderer(window, {
     type: "profilesUpdated",
     payload: {
-      profiles,
+      profiles: profiles.map(profile => localizeProfile(profile, locale)),
       selectedProfileId
     }
   });
@@ -132,10 +141,23 @@ async function handleRendererMessage(
   window: BrowserWindow,
   message: { type?: string; payload?: WizardPayload | { outputDir?: string; path?: string } }
 ): Promise<void> {
+  if (message.type === "setLanguage") {
+    const payload = message.payload as WizardPayload;
+    if (!["system", "zh", "en"].includes(payload.language ?? "")) return;
+    await uiStateStore.updateState({
+      language: payload.language,
+      selectedProfileId: payload.selectedProfileId,
+      selectedSessionIds: payload.selectedSessionIds,
+      outputDir: payload.outputDir
+    });
+    languageDraft = payload.languageDraft;
+    await renderDesktopShell(window);
+    return;
+  }
   if (message.type === "pickOutputDir") {
     const pickedFolder = await dialog.showOpenDialog(window, {
       properties: ["openDirectory", "createDirectory"],
-      buttonLabel: "选择导出目录"
+      buttonLabel: t("选择导出目录")
     });
 
     if (!pickedFolder.filePaths[0]) {
@@ -150,14 +172,10 @@ async function handleRendererMessage(
     return;
   }
 
-  if (!message.payload) {
-    return;
-  }
-
   if (message.type === "pickCodexRoot") {
     const pickedFolder = await dialog.showOpenDialog(window, {
       properties: ["openDirectory"],
-      buttonLabel: "选择 Codex 数据目录"
+      buttonLabel: t("选择 Codex 数据目录")
     });
 
     if (!pickedFolder.filePaths[0]) {
@@ -172,6 +190,8 @@ async function handleRendererMessage(
     });
     return;
   }
+
+  if (!message.payload) return;
 
   if (message.type === "openExportFolder") {
     const outputDir = (message.payload as { outputDir?: string } | undefined)?.outputDir;
@@ -195,13 +215,13 @@ async function handleRendererMessage(
   }
   const sourceProfile = (await profileStore.getProfile(payload.selectedProfileId)) ?? getBuiltinProfiles()[0];
   if (!sourceProfile) {
-    throw new Error("No export profile is available.");
+    throw new Error(t("No export profile is available."));
   }
 
   if (message.type === "deleteProfile") {
     const selectedProfile = await profileStore.getProfile(payload.selectedProfileId);
     if (!selectedProfile || selectedProfile.builtin) {
-      sendToRenderer(window, { type: "status", payload: { text: "内置模式不能删除。" } });
+      sendToRenderer(window, { type: "status", payload: { text: t("内置模式不能删除。") } });
       return;
     }
 
@@ -210,7 +230,7 @@ async function handleRendererMessage(
     await postProfilesUpdated(window, "reading");
     sendToRenderer(window, {
       type: "status",
-      payload: { text: `已删除自定义模式：${selectedProfile.name}` }
+      payload: { text: `${t("已删除自定义模式：")}${selectedProfile.name}` }
     });
     return;
   }
@@ -218,7 +238,7 @@ async function handleRendererMessage(
   const transientProfile = buildProfileFromWizardPayload(payload, sourceProfile);
   const validation = validateProfile(transientProfile);
   if (!validation.valid) {
-    const text = validation.errors.join("；");
+    const text = validation.errors.map(t).join(locale === "zh" ? "；" : "; ");
     sendToRenderer(window, { type: "status", payload: { text, tone: "error" } });
     if (message.type === "export") {
       sendToRenderer(window, { type: "exportFailed", payload: { text } });
@@ -239,7 +259,7 @@ async function handleRendererMessage(
   if (message.type === "saveProfile") {
     const name = payload.customProfileName?.trim();
     if (!name) {
-      sendToRenderer(window, { type: "status", payload: { text: "请输入自定义模式名称后再保存。", tone: "error" } });
+      sendToRenderer(window, { type: "status", payload: { text: t("请输入自定义模式名称后再保存。"), tone: "error" } });
       return;
     }
 
@@ -247,20 +267,20 @@ async function handleRendererMessage(
       ...transientProfile,
       id: `${name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "custom"}-${Date.now()}`,
       name,
-      description: `由桌面导出器保存的自定义模式：${name}`,
+      description: `${t("由桌面导出器保存的自定义模式：")}${name}`,
       builtin: false
     };
     await profileStore.saveProfile(customProfile);
     await uiStateStore.updateState({ selectedProfileId: customProfile.id });
     await postProfilesUpdated(window, customProfile.id);
-    sendToRenderer(window, { type: "status", payload: { text: `已保存自定义模式：${name}`, tone: "success" } });
+    sendToRenderer(window, { type: "status", payload: { text: `${t("已保存自定义模式：")}${name}`, tone: "success" } });
     return;
   }
 
   if (message.type === "updateProfile") {
     const selectedProfile = await profileStore.getProfile(payload.selectedProfileId);
     if (!selectedProfile || selectedProfile.builtin) {
-      sendToRenderer(window, { type: "status", payload: { text: "只有自定义模式可以更新。", tone: "error" } });
+      sendToRenderer(window, { type: "status", payload: { text: t("只有自定义模式可以更新。"), tone: "error" } });
       return;
     }
 
@@ -268,12 +288,12 @@ async function handleRendererMessage(
       ...transientProfile,
       id: selectedProfile.id,
       name: payload.customProfileName?.trim() || selectedProfile.name,
-      description: selectedProfile.description || `由桌面导出器更新的自定义模式：${selectedProfile.name}`,
+      description: selectedProfile.description || `${t("由桌面导出器更新的自定义模式：")}${selectedProfile.name}`,
       builtin: false
     };
     await profileStore.saveProfile(updatedProfile);
     await postProfilesUpdated(window, updatedProfile.id);
-    sendToRenderer(window, { type: "status", payload: { text: `已更新自定义模式：${updatedProfile.name}`, tone: "success" } });
+    sendToRenderer(window, { type: "status", payload: { text: `${t("已更新自定义模式：")}${updatedProfile.name}`, tone: "success" } });
     return;
   }
 
@@ -282,14 +302,14 @@ async function handleRendererMessage(
   }
 
   if (!payload.outputDir?.trim()) {
-    const text = "请先选择导出目录。";
+    const text = t("请先选择导出目录。");
     sendToRenderer(window, { type: "status", payload: { text, tone: "error" } });
     sendToRenderer(window, { type: "exportFailed", payload: { text } });
     return;
   }
 
   if (payload.selectedSessionIds.length === 0) {
-    const text = "请至少勾选一条会话再导出。";
+    const text = t("请至少勾选一条会话再导出。");
     sendToRenderer(window, { type: "status", payload: { text, tone: "error" } });
     sendToRenderer(window, { type: "exportFailed", payload: { text } });
     return;
@@ -300,7 +320,7 @@ async function handleRendererMessage(
   const selectedSessions = allSessions.filter((session) => payload.selectedSessionIds.includes(session.sessionId));
 
   if (selectedSessions.length === 0) {
-    const text = "未找到已勾选的会话。";
+    const text = t("未找到已勾选的会话。");
     sendToRenderer(window, { type: "status", payload: { text, tone: "error" } });
     sendToRenderer(window, { type: "exportFailed", payload: { text } });
     return;
@@ -310,8 +330,8 @@ async function handleRendererMessage(
   sendToRenderer(window, {
     type: "exportStarted",
     payload: {
-      text: `正在导出 ${selectedSessions.length} 条会话，请稍候。`,
-      label: "正在导出...",
+      text: `${t("正在导出 ")}${selectedSessions.length} ${t("条会话，请稍候。")}`,
+      label: t("正在导出..."),
       percent: 8
     }
   });
@@ -327,12 +347,12 @@ async function handleRendererMessage(
       completed += 1;
       sendToRenderer(window, {
         type: "status",
-        payload: { text: `已导出 ${completed} / ${selectedSessions.length} 条会话。`, tone: "progress" }
+        payload: { text: `${t("已导出 ")}${completed} / ${selectedSessions.length} ${t("条会话。")}`, tone: "progress" }
       });
       sendToRenderer(window, {
         type: "exportProgress",
         payload: {
-          text: `已导出 ${completed} / ${selectedSessions.length} 条会话。`,
+          text: `${t("已导出 ")}${completed} / ${selectedSessions.length} ${t("条会话。")}`,
           percent: Math.round((completed / selectedSessions.length) * 100)
         }
       });
@@ -348,7 +368,7 @@ async function handleRendererMessage(
     sendToRenderer(window, {
       type: "exportFinished",
       payload: {
-        text: `已导出 ${selectedSessions.length} 条会话到 ${payload.outputDir}`,
+        text: `${t("已导出 ")}${selectedSessions.length} ${t("条会话到 ")}${payload.outputDir}`,
         outputDir: payload.outputDir,
         exportedCount: selectedSessions.length,
         primaryDocumentPath,

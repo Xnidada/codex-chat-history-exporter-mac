@@ -1,6 +1,8 @@
+import type { LanguagePreference } from "../i18n";
 import type { MementoLike } from "./profile-store";
 
 export interface UiState {
+  language?: LanguagePreference;
   selectedProfileId: string;
   selectedSessionIds: string[];
   outputDir?: string;
